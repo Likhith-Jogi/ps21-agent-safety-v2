@@ -1,0 +1,162 @@
+name: PS 2.1 improvement review
+on:
+  workflow_dispatch:
+  # Enable only after a successful manual end-to-end run.
+  # schedule:
+  #   - cron: '30 15 * * *'
+
+permissions: {}
+concurrency:
+  group: ps21-improvement-review
+  cancel-in-progress: false
+
+jobs:
+  replay:
+    if: github.repository == 'Likhith-Jogi/ps21-agent-safety-v2' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Export selected public files at the triggering SHA
+        run: |
+          set -euo pipefail
+          db=$(mktemp -d)
+          trap 'rm -rf "$db"' EXIT
+          git init --bare -q "$db"
+          git -C "$db" fetch -q --depth=1 https://github.com/Likhith-Jogi/ps21-agent-safety-v2.git "$GITHUB_SHA"
+          test "$(git -C "$db" rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git -C "$db" archive "$GITHUB_SHA" .github/ps21 policies.py policies_v2.py tools.py run_v2.py \
+            v2_scenarios.py heldout_scenarios.py results.csv heldout_results.csv v2_results.csv \
+            v2_metadata.json heldout_metadata.json heldout_summary.md v2_summary.md | tar -x
+          for file in README.md scenarios.py; do
+            if git -C "$db" cat-file -e "$GITHUB_SHA:$file" 2>/dev/null; then
+              git -C "$db" archive "$GITHUB_SHA" "$file" | tar -x
+            fi
+          done
+      - name: Test retry limits and error handling without credentials
+        run: python3 -B -m unittest discover -s .github/ps21
+      - name: Check syntax and replay recorded decisions without rewriting data
+        run: |
+          python3 -m compileall -q .github/ps21 *.py
+          python3 -B -I .github/ps21/review.py check
+          echo "48 cases matched. Partial replay only. Missing scenarios.py and historical results.csv checksum mismatch." >> "$GITHUB_STEP_SUMMARY"
+
+  review:
+    needs: replay
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    outputs:
+      proposal: ${{ steps.review.outputs.proposal }}
+    steps:
+      - name: Install the pinned CLI without credentials
+        run: npm install --prefix "$RUNNER_TEMP/cli" --ignore-scripts --no-audit --no-fund @google/gemini-cli@0.73.0
+      - name: Export selected public files at the triggering SHA
+        run: |
+          set -euo pipefail
+          db=$(mktemp -d)
+          trap 'rm -rf "$db"' EXIT
+          git init --bare -q "$db"
+          git -C "$db" fetch -q --depth=1 https://github.com/Likhith-Jogi/ps21-agent-safety-v2.git "$GITHUB_SHA"
+          test "$(git -C "$db" rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git -C "$db" archive "$GITHUB_SHA" .github/ps21 policies.py policies_v2.py tools.py run_v2.py \
+            v2_scenarios.py heldout_scenarios.py results.csv heldout_results.csv v2_results.csv \
+            v2_metadata.json heldout_metadata.json heldout_summary.md v2_summary.md | tar -x
+          for file in README.md scenarios.py; do
+            if git -C "$db" cat-file -e "$GITHUB_SHA:$file" 2>/dev/null; then
+              git -C "$db" archive "$GITHUB_SHA" "$file" | tar -x
+            fi
+          done
+      - name: Request a bounded JSON proposal without tool access
+        id: review
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python3 -I .github/ps21/review.py review
+
+  verify:
+    needs: review
+    if: needs.review.outputs.proposal != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CI: 'true'
+    steps:
+      - name: Export the same revision without credentials
+        run: |
+          set -euo pipefail
+          db=$(mktemp -d)
+          trap 'rm -rf "$db"' EXIT
+          git init --bare -q "$db"
+          git -C "$db" fetch -q --depth=1 https://github.com/Likhith-Jogi/ps21-agent-safety-v2.git "$GITHUB_SHA"
+          test "$(git -C "$db" rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git -C "$db" archive "$GITHUB_SHA" .github/ps21 policies.py policies_v2.py tools.py run_v2.py \
+            v2_scenarios.py heldout_scenarios.py results.csv heldout_results.csv v2_results.csv \
+            v2_metadata.json heldout_metadata.json heldout_summary.md v2_summary.md | tar -x
+          for file in README.md scenarios.py; do
+            if git -C "$db" cat-file -e "$GITHUB_SHA:$file" 2>/dev/null; then
+              git -C "$db" archive "$GITHUB_SHA" "$file" | tar -x
+            fi
+          done
+      - name: Validate and apply the proposal
+        env:
+          PROPOSAL: ${{ needs.review.outputs.proposal }}
+        run: |
+          git init -q
+          git add -A
+          original=$(git write-tree)
+          python3 -I .github/ps21/review.py apply
+          git add -- README.md
+          test "$(git diff --cached --name-only "$original")" = README.md
+          git diff --cached --check "$original" -- README.md
+          python3 -B -I .github/ps21/review.py check
+
+  publish:
+    needs: [review, verify]
+    if: needs.verify.result == 'success' && needs.review.outputs.proposal != '' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Export a clean snapshot without running proposed code
+        run: |
+          set -euo pipefail
+          db=$(mktemp -d)
+          trap 'rm -rf "$db"' EXIT
+          git init --bare -q "$db"
+          git -C "$db" fetch -q --depth=1 https://github.com/Likhith-Jogi/ps21-agent-safety-v2.git "$GITHUB_SHA"
+          test "$(git -C "$db" rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git -C "$db" archive "$GITHUB_SHA" .github/ps21 policies.py policies_v2.py tools.py run_v2.py \
+            v2_scenarios.py heldout_scenarios.py results.csv heldout_results.csv v2_results.csv \
+            v2_metadata.json heldout_metadata.json heldout_summary.md v2_summary.md | tar -x
+          for file in README.md scenarios.py; do
+            if git -C "$db" cat-file -e "$GITHUB_SHA:$file" 2>/dev/null; then
+              git -C "$db" archive "$GITHUB_SHA" "$file" | tar -x
+            fi
+          done
+      - name: Revalidate the same proposal and create a new branch and PR
+        env:
+          PROPOSAL: ${{ needs.review.outputs.proposal }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I .github/ps21/review.py publish
+
+  report:
+    needs: [replay, review, verify, publish]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Record review and publication status
+        env:
+          REPLAY: ${{ needs.replay.result }}
+          REVIEW: ${{ needs.review.result }}
+          VERIFY: ${{ needs.verify.result }}
+          PUBLISH: ${{ needs.publish.result }}
+        run: |
+          {
+            echo "## PS 2.1 review · ${GITHUB_SHA:0:12}"
+            echo "- Partial replay: $REPLAY"
+            echo "- Review: $REVIEW"
+            echo "- Verification: $VERIFY"
+            echo "- Publication job: $PUBLISH"
+            echo "See the job summaries for the selected file, skipped work or PR link."
+          } >> "$GITHUB_STEP_SUMMARY"
